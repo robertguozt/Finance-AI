@@ -1,26 +1,36 @@
 # Benchmarks
 
-**Method:** `python benchmark_baseline.py`, fixed ticker=AAPL, median of 5 runs.
-**Machine:** Local (Windows / conda base).
+## Method
 
-## End-to-end analysis latency (before = SQLite + serial recommender)
+The historical baseline was recorded with the earlier serial recommendation implementation: five local runs on Windows using a conda environment.
 
-| Stage | Before | After |
-|---|---|---|
-| fundamentals | 0.812s | (TBD) |
-| news | 0.799s | (TBD) |
-| embed | 0.261s | (TBD) |
-| **recommend** | **25.017s** | (TBD) |
-| **Total** | **28.765s** | (TBD) |
+The current implementation was measured over five sequential local runs. Each run analyzed AAPL and used the same recommendation inputs: `"I like tech growth stocks"`, `["stable income"]`, `15%` expected return, and `"Medium"` risk tolerance. The recommender read 181 precomputed feature rows from Neon PostgreSQL. Each run returned 20 news articles and 5 recommendations.
 
-## Upstream API calls (per analysis)
+Times below are medians of five runs. Model loading and other startup work were excluded. The measured stages stop after embedding and recommendation; they **do not include Gemini generation, HTTP, or Redis cache lookup**.
 
-| Upstream | Before | After |
-|---|---|---|
-| yfinance | 31 | (TBD) |
-| newsapi | 1 | (TBD) |
+## Data preparation and recommendation latency
 
-## Key findings
-- The `recommend` stage accounts for 87% of total latency — the sole bottleneck.
-- It serially fetches 30 tickers one by one, causing 30 of the 31 yfinance calls.
-- Optimization target: parallelize / replace live fetches with a local historical table to eliminate the 25s.
+| Stage | Historical before | Current after |
+|---|---:|---:|
+| Fundamentals | 0.812s | 0.100s |
+| News | 0.799s | 0.147s |
+| Embedding and FAISS index creation | 0.261s | 0.838s |
+| Recommendation | 25.017s | 0.107s |
+| Total measured stages | 28.765s | 1.204s |
+
+The total is the median of each run's total, not the sum of the stage medians.
+
+## Upstream API calls per run
+
+| Upstream | Historical before | Current after |
+|---|---:|---:|
+| yfinance | 31 | 0 |
+| NewsAPI | 1 | 1 |
+
+## Findings and limitations
+
+- In the historical baseline, the serial recommender made 30 of the 31 yfinance requests and accounted for approximately 87% of the measured total.
+- The current recommender reads precomputed features from PostgreSQL and scores them with vectorized pandas operations. It makes no yfinance request during analysis.
+- The current embedding stage took longer than the historical measurement. News content, network conditions, environment, and model state can affect stage times.
+- These measurements were taken at different times and are **not a controlled, same-day A/B comparison**. They measure local Python stages, not production website response time or forecast accuracy.
+- A separate recommendation-only test of the current implementation had a 0.156s median over five runs; the 0.107s figure above is the recommendation stage measured within the current pipeline test.
