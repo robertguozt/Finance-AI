@@ -1,10 +1,11 @@
-#import yfinance as yf
+import yfinance as yf
 import requests
 import re
 import sys
 import os
 import psycopg2
 from psycopg2.extras import Json
+import math
 
 # bench
 CALL_COUNTS = {"yfinance": 0, "alpha_vantage": 0, "newsapi": 0}
@@ -61,7 +62,8 @@ def _number_or_none(value):
         return None
 
     try:
-        return float(value)
+        number = float(value)
+        return number if math.isfinite(number) else None
     except (TypeError, ValueError):
         return None
 
@@ -85,7 +87,7 @@ def _normalize_sector(raw_sector):
     return sector_map.get(normalized_key, str(raw_sector).title())
 
 
-def _load_cached_alpha_data(ticker_symbol):
+def _load_cached_fundamentals_data(ticker_symbol):
     database_url = os.environ.get("DATABASE_URL")
 
     if not database_url:
@@ -104,7 +106,6 @@ def _load_cached_alpha_data(ticker_symbol):
                     updated_at >= NOW() - INTERVAL '7 days' AS is_fresh
                 FROM fundamentals
                 WHERE ticker = %s
-                  AND provider = 'alpha_vantage'
                   AND provider_data IS NOT NULL
                 """,
                 (ticker_symbol,),
@@ -143,7 +144,7 @@ def _load_cached_alpha_data(ticker_symbol):
             conn.close()
 
 
-def _save_alpha_data(ticker_symbol, provider_data):
+def _save_fundamentals_data(ticker_symbol, provider_data):
     database_url = os.environ.get("DATABASE_URL")
 
     if not database_url:
@@ -191,13 +192,13 @@ def _save_alpha_data(ticker_symbol, provider_data):
                     ticker_symbol,
                     sector,
                     market_cap,
-                    "alpha_vantage",
+                    "yfinance",
                     Json(provider_data),
                 ),
             )
 
         conn.commit()
-        print(f"Saved Alpha Vantage fundamentals for {ticker_symbol}.")
+        print(f"Saved yfinance fundamentals for {ticker_symbol}.")
 
     except Exception as error:
         if conn is not None:
@@ -208,70 +209,6 @@ def _save_alpha_data(ticker_symbol, provider_data):
     finally:
         if conn is not None:
             conn.close()
-
-
-def _fetch_alpha_overview(ticker_symbol, api_key):
-    CALL_COUNTS.setdefault("alpha_vantage", 0)
-    CALL_COUNTS["alpha_vantage"] += 1
-
-    response = requests.get(
-        ALPHA_VANTAGE_URL,
-        params={
-            "function": "OVERVIEW",
-            "symbol": ticker_symbol,
-            "apikey": api_key,
-        },
-        timeout=15,
-    )
-    response.raise_for_status()
-
-    data = response.json()
-
-    provider_error = (
-        data.get("Error Message")
-        or data.get("Information")
-        or data.get("Note")
-    )
-
-    if provider_error:
-        raise RuntimeError(provider_error)
-
-    if data.get("Symbol", "").upper() != ticker_symbol:
-        raise RuntimeError(
-            f"Alpha Vantage returned no overview for {ticker_symbol}."
-        )
-
-    return data
-
-
-def _fetch_alpha_price(ticker_symbol, api_key):
-    CALL_COUNTS.setdefault("alpha_vantage", 0)
-    CALL_COUNTS["alpha_vantage"] += 1
-
-    response = requests.get(
-        ALPHA_VANTAGE_URL,
-        params={
-            "function": "GLOBAL_QUOTE",
-            "symbol": ticker_symbol,
-            "apikey": api_key,
-        },
-        timeout=15,
-    )
-    response.raise_for_status()
-
-    data = response.json()
-
-    provider_error = (
-        data.get("Error Message")
-        or data.get("Information")
-        or data.get("Note")
-    )
-
-    if provider_error:
-        raise RuntimeError(provider_error)
-
-    quote = data.get("Global Quote", {})
-    return _number_or_none(quote.get("05. price"))
 
 
 def _build_fundamentals(provider_data, current_price):
@@ -312,64 +249,96 @@ def _build_fundamentals(provider_data, current_price):
 
 def get_fundamentals(ticker_symbol):
     ticker_symbol = ticker_symbol.strip().upper()
-
-    cached_data, cache_is_fresh, current_price = (
-        _load_cached_alpha_data(ticker_symbol)
+    cached_data, _, stored_price = _load_cached_fundamentals_data(
+        ticker_symbol
     )
 
-    if cached_data and cache_is_fresh:
-        print(f"Using cached Alpha Vantage data for {ticker_symbol}.")
-        fundamentals = _build_fundamentals(cached_data,current_price)
-        summary = (
-            cached_data.get("Description")
-            or "No company summary was provided."
-        )
-        return fundamentals, summary
+    try:
+        print(f"Fetching yfinance fundamentals for {ticker_symbol}...")
+        CALL_COUNTS["yfinance"] = CALL_COUNTS.get("yfinance", 0) + 1
 
-    api_key = os.environ.get("ALPHA_VANTAGE_API_KEY")
+        info = yf.Ticker(ticker_symbol).info
+        if not isinstance(info, dict) or not info:
+            raise RuntimeError("yfinance returned no company data")
 
-    if not api_key:
-        print("Error: ALPHA_VANTAGE_API_KEY is not configured.")
+        field_map = {
+            "MarketCapitalization": "marketCap",
+            "TrailingPE": "trailingPE",
+            "ForwardPE": "forwardPE",
+            "PriceToBookRatio": "priceToBook",
+            "PEGRatio": "trailingPegRatio",
+            "EPS": "trailingEps",
+            "ReturnOnEquityTTM": "returnOnEquity",
+            "52WeekHigh": "fiftyTwoWeekHigh",
+            "52WeekLow": "fiftyTwoWeekLow",
+        }
 
-        if cached_data:
-            print(f"Using stale cached data for {ticker_symbol}.")
-            return (
-                _build_fundamentals(cached_data, current_price),
-                cached_data.get("Description")
-                or "No company summary was provided.",
+        provider_data = {
+            target: _number_or_none(info.get(source))
+            for target, source in field_map.items()
+        }
+
+        if provider_data["PEGRatio"] is None:
+            provider_data["PEGRatio"] = _number_or_none(
+                info.get("pegRatio")
             )
 
-        return {}, "Error fetching company summary."
-
-    try:
-        print(
-            f"Fetching Alpha Vantage fundamentals for "
-            f"{ticker_symbol}..."
-        )
-        provider_data = _fetch_alpha_overview(ticker_symbol, api_key)
-
+        current_price = _number_or_none(info.get("currentPrice"))
         if current_price is None:
-            current_price = _fetch_alpha_price(ticker_symbol, api_key)
+            current_price = _number_or_none(
+                info.get("regularMarketPrice")
+            )
+        if current_price is None:
+            current_price = stored_price
 
-            if current_price is not None:
-                provider_data["_CachedCurrentPrice"] = current_price
+        dividend_yield = _number_or_none(
+            info.get("trailingAnnualDividendYield")
+        )
+        if dividend_yield is None and current_price:
+            dividend_rate = _number_or_none(
+                info.get("dividendRate")
+            )
+            if dividend_rate is not None:
+                dividend_yield = dividend_rate / current_price
 
-        _save_alpha_data(ticker_symbol, provider_data)
+        provider_data["DividendYield"] = dividend_yield
+        provider_data["Sector"] = info.get("sector")
+        provider_data["Description"] = info.get(
+            "longBusinessSummary"
+        )
+        provider_data["_CachedCurrentPrice"] = current_price
 
-        fundamentals = _build_fundamentals(provider_data, current_price)
+        if not any(
+            provider_data[key] is not None
+            for key in (
+                "MarketCapitalization",
+                "TrailingPE",
+                "EPS",
+                "52WeekHigh",
+            )
+        ):
+            raise RuntimeError(
+                "yfinance returned no usable financial metrics"
+            )
+
+        _save_fundamentals_data(ticker_symbol, provider_data)
+
+        fundamentals = _build_fundamentals(
+            provider_data, current_price
+        )
         summary = (
-            provider_data.get("Description")
+            provider_data["Description"]
             or "No company summary was provided."
         )
-
         return fundamentals, summary
 
     except Exception as error:
-        print(f"Error fetching Alpha Vantage fundamentals: {error}")
+        print(f"Error fetching yfinance fundamentals: {error}")
+
         if cached_data:
-            print(f"Using stale cached data for {ticker_symbol}.")
+            print(f"Using cached fundamentals for {ticker_symbol}.")
             return (
-                _build_fundamentals(cached_data, current_price),
+                _build_fundamentals(cached_data, stored_price),
                 cached_data.get("Description")
                 or "No company summary was provided.",
             )

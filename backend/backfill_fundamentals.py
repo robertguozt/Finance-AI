@@ -3,13 +3,14 @@ import time
 import psycopg2
 import yfinance as yf
 from dotenv import load_dotenv
+from pathlib import Path
 
-load_dotenv()
-
-DATABASE_URL = os.environ.get("DATABASE_URL")
+load_dotenv(Path(__file__).with_name(".env"))
 
 TICKER_LIMIT = 50
-DELAY_SECONDS = 1.0
+DELAY_SECONDS = 3.0
+
+DATABASE_URL = os.environ.get("DATABASE_URL")
 
 
 def backfill_fundamentals():
@@ -18,9 +19,13 @@ def backfill_fundamentals():
 
     cur.execute(
         """
-        SELECT DISTINCT ticker
-        FROM prices
-        ORDER BY ticker
+        SELECT DISTINCT tf.ticker
+        FROM ticker_features tf
+        LEFT JOIN fundamentals f ON f.ticker = tf.ticker
+        WHERE f.sector IS NULL
+           OR BTRIM(f.sector) = ''
+           OR LOWER(f.sector) = 'unknown'
+        ORDER BY tf.ticker
         LIMIT %s
         """,
         (TICKER_LIMIT,),
@@ -36,6 +41,13 @@ def backfill_fundamentals():
             info = yf.Ticker(ticker).info
 
             sector = info.get("sector")
+            if sector:
+                sector = {
+                    "financial services": "Finance",
+                    "consumer cyclical": "Consumer",
+                    "consumer defensive": "Consumer",
+                    "industrials": "Industrial",
+                }.get(sector.strip().lower(), sector.strip().title())
             market_cap = info.get("marketCap")
 
             if not sector:
@@ -44,25 +56,20 @@ def backfill_fundamentals():
 
             cur.execute(
                 """
-                INSERT INTO fundamentals (
-                    ticker,
-                    sector,
-                    market_cap,
-                    volatility,
-                    updated_at
-                )
-                VALUES (%s, %s, %s, %s, NOW())
+                INSERT INTO fundamentals (ticker, sector, market_cap)
+                VALUES (%s, %s, %s)
                 ON CONFLICT (ticker)
                 DO UPDATE SET
                     sector = EXCLUDED.sector,
-                    market_cap = EXCLUDED.market_cap,
-                    updated_at = NOW()
+                    market_cap = COALESCE(
+                        EXCLUDED.market_cap,
+                        fundamentals.market_cap
+                    )
                 """,
                 (
                     ticker,
                     sector,
                     int(market_cap) if market_cap else None,
-                    None,
                 ),
             )
 
