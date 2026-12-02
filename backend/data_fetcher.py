@@ -6,6 +6,7 @@ import os
 import psycopg2
 from psycopg2.extras import Json
 import math
+from datetime import date, datetime, timezone
 
 # bench
 CALL_COUNTS = {"yfinance": 0, "alpha_vantage": 0, "newsapi": 0}
@@ -114,7 +115,7 @@ def _load_cached_fundamentals_data(ticker_symbol):
 
             cur.execute(
                 """
-                SELECT close
+                SELECT close, trade_date
                 FROM prices
                 WHERE ticker = %s
                 ORDER BY trade_date DESC
@@ -127,11 +128,28 @@ def _load_cached_fundamentals_data(ticker_symbol):
         cached_data = cache_row[0] if cache_row else None
         is_fresh = bool(cache_row[1]) if cache_row else False
         latest_price = float(price_row[0]) if price_row else None
+        price_date = price_row[1] if price_row else None
 
-        if latest_price is None and cached_data:
-            latest_price = _number_or_none(
-                cached_data.get("_CachedCurrentPrice")
-            )
+        if isinstance(price_date, datetime):
+            price_date = price_date.date()
+
+        if cached_data:
+            quote_price = _number_or_none(cached_data.get("_CachedCurrentPrice"))
+
+            try:
+                quote_date = date.fromisoformat(cached_data.get("_CachedPriceDate"))
+            except (TypeError, ValueError):
+                quote_date = None
+
+            if quote_price is not None and (
+                    latest_price is None
+                    or (
+                            quote_date is not None
+                            and price_date is not None
+                            and quote_date > price_date
+                    )
+            ):
+                latest_price = quote_price
 
         return cached_data, is_fresh, latest_price
 
@@ -247,11 +265,22 @@ def _build_fundamentals(provider_data, current_price):
     return fundamentals
 
 
-def get_fundamentals(ticker_symbol):
+def get_fundamentals(ticker_symbol, refresh=False):
     ticker_symbol = ticker_symbol.strip().upper()
     cached_data, _, stored_price = _load_cached_fundamentals_data(
         ticker_symbol
     )
+
+    if not refresh:
+        if not cached_data:
+            return {}, "No cached fundamental data is available yet."
+
+        print(f"Using Neon fundamentals for {ticker_symbol}.")
+        return (
+            _build_fundamentals(cached_data, stored_price),
+            cached_data.get("Description")
+            or "No company summary was provided.",
+        )
 
     try:
         print(f"Fetching yfinance fundamentals for {ticker_symbol}...")
@@ -283,13 +312,15 @@ def get_fundamentals(ticker_symbol):
                 info.get("pegRatio")
             )
 
-        current_price = _number_or_none(info.get("currentPrice"))
-        if current_price is None:
-            current_price = _number_or_none(
+        quote_price = _number_or_none(info.get("currentPrice"))
+        if quote_price is None:
+            quote_price = _number_or_none(
                 info.get("regularMarketPrice")
             )
-        if current_price is None:
-            current_price = stored_price
+
+        current_price = (
+            quote_price if quote_price is not None else stored_price
+        )
 
         dividend_yield = _number_or_none(
             info.get("trailingAnnualDividendYield")
@@ -306,7 +337,24 @@ def get_fundamentals(ticker_symbol):
         provider_data["Description"] = info.get(
             "longBusinessSummary"
         )
-        provider_data["_CachedCurrentPrice"] = current_price
+        provider_data["_CachedCurrentPrice"] = quote_price
+
+        quote_timestamp = _number_or_none(
+            info.get("regularMarketTime")
+        )
+        if (
+                quote_price is not None
+                and quote_timestamp is not None
+                and 0 < quote_timestamp < 4_000_000_000
+        ):
+            provider_data["_CachedPriceDate"] = (
+                datetime.fromtimestamp(
+                    quote_timestamp, tz=timezone.utc
+                )
+                .date()
+                .isoformat()
+            )
+
 
         if not any(
             provider_data[key] is not None
