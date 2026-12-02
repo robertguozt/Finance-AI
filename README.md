@@ -32,15 +32,14 @@ flowchart LR
     User[User] --> Frontend[Next.js Frontend<br/>Vercel]
     Frontend --> Backend[FastAPI Backend<br/>Render]
 
-    Backend --> Database[(Neon PostgreSQL)]
-    Backend --> Alpha[Alpha Vantage]
+    Local[Local yfinance data refresh] --> Database[(Neon PostgreSQL)]
+    Backend <--> Database
     Backend --> News[NewsAPI]
-    Backend --> Cache[Redis Cache<br/>Optional]
+    Backend --> Cache[Redis Analysis Cache<br/>Optional]
 
     News --> Embeddings[Sentence Transformers]
     Embeddings --> FAISS[FAISS Retrieval]
     FAISS --> Gemini[Gemini Analysis]
-    Alpha --> Gemini
 
     Database --> Recommender[Rule-Based Recommender]
     Recommender --> Backend
@@ -49,8 +48,8 @@ flowchart LR
 
 ## How It Works
 1. The user submits a ticker and investment preferences through the Next.js dashboard.
-2. The FastAPI backend retrieves cached fundamentals and price data from Neon.
-3. Missing fundamentals are requested from Alpha Vantage and cached in PostgreSQL.
+2. The backend checks Redis for a cached analysis. On a cache miss, it reads stored fundamentals and prices from Neon PostgreSQL.
+3. Local maintenance scripts fetch market data through yfinance and save it to Neon. Website analysis requests do not call yfinance.
 4. Recent articles are retrieved through NewsAPI.
 5. Sentence Transformers converts the news and company summary into embeddings.
 6. FAISS retrieves the most relevant text for the requested stock.
@@ -75,13 +74,14 @@ flowchart LR
 The recommendation engine scores up to 50 candidate stocks with sufficient historical data. User preferences affect the recommendation ranking but do not alter the analyzed stock’s forecast.
 
 ## Data Sources
-- **Alpha Vantage** — company fundamentals and recent daily market data
-- **Stooq** — historical OHLCV data used to build the original price database
+- **yfinance** — used locally to refresh historical prices, company fundamentals, and available quotes before storing them in Neon
+- **Stooq** — used to seed the original historical OHLCV price database
 - **NewsAPI** — recent company and market news
-- **Neon PostgreSQL** — persistent storage for prices, fundamentals, jobs, and precomputed stock features
+- **Neon PostgreSQL** — persistent storage for prices, fundamentals, jobs, and precomputed recommendation features
 - **Gemini API** — structured analysis and forecast generation
+- **Redis (optional)** — caches completed analyses for up to one hour
 
-Fundamental data is cached to reduce external API usage. If a provider is temporarily unavailable or rate-limited, the backend returns a transparent fallback instead of inventing missing financial values.
+Market data on the website is not a live trading feed. Its freshness depends on the latest local refresh. When fundamentals are missing, the backend reports their unavailability rather than inventing financial values.
 
 ## Technology Stack
 ### Frontend
@@ -110,7 +110,8 @@ Fundamental data is cached to reduce external API usage. If a provider is tempor
 - NumPy
 - pandas
 - NLTK
-- Alpha Vantage
+- yfinance
+- Stooq
 - NewsAPI
 
 ## API Endpoints
@@ -127,7 +128,7 @@ Fundamental data is cached to reduce external API usage. If a provider is tempor
 - Node.js 18 or later
 - PostgreSQL database
 - Optional Redis instance
-- Alpha Vantage, NewsAPI, and Gemini API keys
+- NewsAPI and Gemini API keys
 
 ### Backend setup
 ```bash
@@ -157,7 +158,6 @@ Create `backend/.env`:
 DATABASE_URL=your_postgresql_connection_string
 GEMINI_API_KEY=your_gemini_api_key
 YOUR_API_KEY=your_newsapi_key
-ALPHA_VANTAGE_API_KEY=your_alpha_vantage_api_key
 REDIS_URL=redis://localhost:6379/0
 ```
 
@@ -209,7 +209,7 @@ The backend will be available at http://localhost:8001.
 - Production secrets are stored as platform environment variables and are not committed to Git.
 
 ## Current Limitations
-- Alpha Vantage’s free tier limits the number of uncached fundamental requests per day.
+- Market data requires local refreshes; scheduled refresh jobs have not yet been configured.
 - Some stocks may have incomplete sector metadata.
 - Recommendation quality depends on the available historical data and candidate universe.
 - AI-generated forecasts are not guaranteed predictions of future market performance.
